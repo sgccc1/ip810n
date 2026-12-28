@@ -1,0 +1,138 @@
+name: build-boot-img
+
+# 在 GitHub Actions 上编译 ip810n（Hi3798MV320 / 2G+32G / 内置百兆 PHY）的 boot.img。
+# 仓库自带补丁、驱动源、板级 dts 和配置，只从 cdn.kernel.org 取 linux-7.3.6 源码。
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'mod = 影音驱动做成 .ko（Image 压进 u-boot 15MiB 读窗）；int = 全部内建（会超窗，仅用于验证补丁）'
+        type: choice
+        options: [mod, int]
+        default: mod
+      localversion:
+        description: 'CONFIG_LOCALVERSION（原样写入）'
+        required: false
+        default: '7.3.6-hg680kd-arm64-ip810n-emmc-intphy-mod'
+      module_unload:
+        description: '开启 CONFIG_MODULE_UNLOAD'
+        type: boolean
+        default: false
+      pack_name:
+        description: '产物名前缀'
+        required: false
+        default: 'ip810n-boot-mac'
+  push:
+    branches: [main]
+    paths:
+      - 'board/**'
+      - 'drivers/**'
+      - 'config/**'
+      - 'patches/**'
+      - 'scripts/**'
+      - 'build.sh'
+      - '.github/workflows/**'
+
+concurrency:
+  group: boot-img-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  KVER: '7.3.6'
+  KSRC_URL: 'https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.6.tar.xz'
+  KSRC_SHA256: '8183d475a76a0faffa92d6cd500af421f589dfd0300a0f1060bb875e11d45723'
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      KTREE: ${{ github.workspace }}/kbuild/linux-7.3.6
+      OUT: ${{ github.workspace }}/kbuild/out
+      MODE: ${{ inputs.mode || 'mod' }}
+      LOCALVERSION: ${{ inputs.localversion || '7.3.6-hg680kd-arm64-ip810n-emmc-intphy-mod' }}
+      MODULE_UNLOAD: ${{ inputs.module_unload && '1' || '0' }}
+      PACK_NAME: ${{ inputs.pack_name || 'ip810n-boot-mac' }}
+      ARTIFACT_DIR: ${{ github.workspace }}/kbuild/artifacts
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装交叉工具链与内核构建依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            bison flex libssl-dev libelf-dev bc kmod cpio xz-utils zstd \
+            device-tree-compiler python3
+          aarch64-linux-gnu-gcc --version | head -1
+
+      - name: 缓存内核源码包
+        uses: actions/cache@v4
+        with:
+          path: kbuild/download
+          key: linux-${{ env.KVER }}-${{ env.KSRC_SHA256 }}
+
+      - name: 下载并校验内核源码
+        run: |
+          mkdir -p kbuild/download
+          TARBALL="kbuild/download/linux-${KVER}.tar.xz"
+          if [ ! -f "$TARBALL" ]; then
+            for i in 1 2 3; do
+              curl -fL --retry 3 --retry-delay 5 -o "$TARBALL" "$KSRC_URL" && break
+              echo "第 $i 次下载失败，重试"; sleep 5
+            done
+          fi
+          ACTUAL=$(sha256sum "$TARBALL" | cut -d' ' -f1)
+          if [ "$ACTUAL" != "$KSRC_SHA256" ]; then
+            echo "::error::内核源码 sha256 不匹配，期望 $KSRC_SHA256，实际 $ACTUAL"
+            exit 1
+          fi
+          tar -xJf "$TARBALL" -C kbuild
+          echo "源码树就绪：$(ls $KTREE | wc -l) 个顶层条目"
+
+      - name: 编译 boot.img
+        run: |
+          chmod +x build.sh
+          ./build.sh
+
+      - name: 构建摘要
+        if: always()
+        run: |
+          {
+            echo "## ip810n boot.img"
+            echo ""
+            echo "| 项 | 值 |"
+            echo "| --- | --- |"
+            echo "| 运行器 | ubuntu-24.04 / $(nproc) 核 |"
+            echo "| 工具链 | aarch64-linux-gnu-gcc $(aarch64-linux-gnu-gcc -dumpfullversion) |"
+            echo "| LOCALVERSION | $LOCALVERSION |"
+            echo "| 模式 | $MODE |"
+            [ -f "$ARTIFACT_DIR/kernel.release" ] && echo "| kernelrelease | $(cat "$ARTIFACT_DIR/kernel.release") |"
+            [ -f "$ARTIFACT_DIR/$PACK_NAME-60M.img" ] && echo "| boot.img | $(stat -c %s "$ARTIFACT_DIR/$PACK_NAME-60M.img") 字节 |"
+            echo ""
+            echo '```'
+            cat "$ARTIFACT_DIR/SHA256SUMS" 2>/dev/null || echo "无 SHA256SUMS"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 上传产物
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: boot-img-${{ github.run_number }}
+          path: kbuild/artifacts/
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: 失败时保留日志
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs-${{ github.run_number }}
+          path: |
+            kbuild/artifacts/logs/
+            kbuild/out/.config
+          retention-days: 7
+          if-no-files-found: ignore
