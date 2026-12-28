@@ -1,0 +1,9 @@
+# 构建中间产物
+out*/
+kbuild/
+*.o
+*.ko
+*.o.d
+*.cmd
+*.rej
+*.orig
