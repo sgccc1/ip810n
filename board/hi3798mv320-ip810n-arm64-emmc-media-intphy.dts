@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// ip810n 50MA1 / 72MA1 (Hi3798MV320, 2G/32G): eMMC 根 + 内置百兆 PHY + 完整影音链 + USB(xHCI)
+//
+// 与 HG680KD 的差异：HG680KD 用板上外部 PHY（MDIO 地址 1），ip810n 用芯片内置百兆 PHY。
+// 这里删掉 phy-handle 与外部 PHY 子节点，改由驱动在 MDIO 0..7 上扫描内置 PHY；
+// phy-mode 固定 MII（内置 FE PHY 走 MII）。
+#include "hi3798mv320-fiberhome-hg680kd-arm64-usb-final.dts"
+
+&{/chosen} {
+	bootargs = "console=ttyAMA0,115200n8 console=tty0 earlycon=pl011,mmio32,0xf8b00000 clk_ignore_unused net.ifnames=0 root=/dev/mmcblk0p18 rootfstype=ext4 rootwait rw panic=-1 cma=384M blkdevparts=mmcblk0:2M(fastboot),512K(bootargs),512K(bootargsbak),19M(recovery),2M(deviceinfo),8M(securestore),2M(atf),8M(baseparam),8M(pqparam),2M(dtbo),10M(logo),10M(logobak),20M(dfx),20M(recoverybak),60M(boot),20M(misc),20M(trustedcore),-(rootfs)";
+};
+
+/* usb.dts 为走 USB 根临时关掉了 eMMC，这里恢复：eMMC 根可读写 */
+&{/soc/mmc@f9830000} {
+	status = "okay";
+};
+
+/* 内置百兆 PHY：去掉外部 PHY 绑定，交给驱动自动扫描 */
+&{/soc/ethernet@f9840000} {
+	phy-mode = "mii";
+
+	/*
+	 * 原厂 dts 的 PHY 复位是 CRG 0x0cc bit5，命名为 phy_reset：
+	 *   resets = <&crg 0x3bc 0>, <&crg 0xd0 0>, <&crg 0xcc 5>;
+	 * 之前这里只有前两项，驱动的 devm_reset_control_get(dev,"phy")
+	 * 拿不到句柄，hix5hd2_phy_reset() 从未执行，
+	 * PHY 一直停在复位态（实测 CRG 0x0cc = 0x20，bit5=1），
+	 * MDIO 读任何地址都是 0。u-boot 能通正是因为它是 0。
+	 */
+	resets = <&crg 0x3bc 0>, <&crg 0x0d0 0>, <&crg 0xcc 5>;
+	reset-names = "mac_core", "mac_ifc", "phy";
+	/* PRE(us) PULSE(us) POST(us)，驱动要求正好三项 */
+	hisilicon,phy-reset-delays-us = <10000 2000 500>;
+
+	/*
+	 * 修掉随机 MAC。驱动 hix5hd2_dev_probe() 里是
+	 *   ret = of_get_ethdev_address(node, ndev);
+	 *   if (ret) eth_hw_addr_random(ndev);
+	 * 而 of_get_ethdev_address() 的查找顺序是
+	 *   mac-address -> local-mac-address -> nvmem "mac-address" 单元
+	 * 原来三者都没有，于是每次开机随机生成，DHCP 里地址一直变。
+	 */
+	local-mac-address = [20 be b4 34 68 51];
+
+	/delete-property/ phy-handle;
+	/delete-node/ ethernet-phy@1;
+};
+
+/*
+ * 第二个 xHCI 实例：OTG 口。出厂 dts 里是标准的 snps,dwc3 节点
+ * （0xf9890000，GIC_SPI 63，clocks = <&crg 0xb8>，只有一路 USB2 PHY）。
+ * 这里交给自写的 hisilicon,hi3798mv320-xhci-otg 分支：
+ * 它负责把 GCTL.PRTCAPDIR 切成 HOST，否则这路 USB2 PHY 不接到主机端口，
+ * 表现为「控制器起来了但 root hub 没有端口」，插设备永远没有 connect。
+ */
+&{/soc} {
+	usb@f9890000 {
+		compatible = "hisilicon,hi3798mv320-xhci-otg";
+		reg = <0x0 0xf9890000 0x0 0x10000>,
+		      <0x0 0xf9865000 0x0 0x1000>;
+		reg-names = "xhci", "phy0";
+		interrupts = <0x00 0x3f 0x04>;
+		hisilicon,crg = <&crg>;
+		status = "okay";
+	};
+};

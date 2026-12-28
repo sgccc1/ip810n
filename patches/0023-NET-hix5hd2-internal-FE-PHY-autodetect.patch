@@ -1,0 +1,85 @@
+From: ip810n bring-up
+Subject: [PATCH] net: hix5hd2: support chip-integrated FE PHY on Hi3798MV320
+
+Hi3798MV320 integrates one GMAC and one 100M FE PHY. On boards that use
+the internal PHY (e.g. Hisense IP810N), DTS has no phy-handle: let the
+driver fall back to an MDIO scan over addresses 0..7 and connect to the
+first PHY that answers. phy-mode defaults to MII when absent.
+
+--- a/drivers/net/ethernet/hisilicon/hix5hd2_gmac.c
++++ b/drivers/net/ethernet/hisilicon/hix5hd2_gmac.c
+@@ -273,6 +273,7 @@
+ 	struct reset_control *phy_rst;
+ 	u32 phy_reset_delays[DELAYS_NUM];
+ 	struct mii_bus *bus;
++	struct phy_device *auto_phydev;
+ 	struct napi_struct napi;
+ 	struct work_struct tx_timeout_task;
+ };
+@@ -856,8 +857,14 @@
+ 		return ret;
+ 	}
+ 
+-	phy = of_phy_connect(dev, priv->phy_node,
+-			     &hix5hd2_adjust_link, 0, priv->phy_mode);
++	if (priv->phy_node) {
++		phy = of_phy_connect(dev, priv->phy_node,
++				     &hix5hd2_adjust_link, 0, priv->phy_mode);
++	} else {
++		ret = phy_connect_direct(dev, priv->auto_phydev,
++					 &hix5hd2_adjust_link, priv->phy_mode);
++		phy = ret ? NULL : priv->auto_phydev;
++	}
+ 	if (!phy) {
+ 		clk_disable_unprepare(priv->mac_ifc_clk);
+ 		clk_disable_unprepare(priv->mac_core_clk);
+@@ -966,7 +973,7 @@
+ 
+ 	val = readl_relaxed(base + MDIO_RDATA_STATUS);
+ 	if (val & MDIO_R_VALID) {
+-		dev_err(bus->parent, "SMI bus read not valid\n");
++		dev_dbg(bus->parent, "SMI bus read not valid\n");
+ 		ret = -ENODEV;
+ 		goto out;
+ 	}
+@@ -1212,15 +1219,35 @@
+ 
+ 	ret = of_get_phy_mode(node, &priv->phy_mode);
+ 	if (ret) {
+-		netdev_err(ndev, "not find phy-mode\n");
+-		goto err_mdiobus;
++		/* 芯片内置百兆 PHY 走 MII 接口 */
++		priv->phy_mode = PHY_INTERFACE_MODE_MII;
++		netdev_info(ndev, "no phy-mode property, assume MII\n");
+ 	}
+ 
+ 	priv->phy_node = of_parse_phandle(node, "phy-handle", 0);
+ 	if (!priv->phy_node) {
+-		netdev_err(ndev, "not find phy-handle\n");
+-		ret = -EINVAL;
+-		goto err_mdiobus;
++		int addr;
++
++		/*
++		 * 内置 PHY：DTS 没有 phy-handle 时，在 MDIO 地址 0..7
++		 * 上扫描，命中的第一个 PHY 即作为上行口。
++		 */
++		for (addr = 0; addr < 8; addr++) {
++			struct phy_device *p = mdiobus_scan_c22(bus, addr);
++
++			if (!IS_ERR(p)) {
++				priv->auto_phydev = p;
++				netdev_info(ndev,
++					    "auto PHY at mdio %d, id %08x\n",
++					    addr, p->phy_id);
++				break;
++			}
++		}
++		if (!priv->auto_phydev) {
++			netdev_err(ndev, "no PHY found on mdio bus\n");
++			ret = -ENODEV;
++			goto err_mdiobus;
++		}
+ 	}
+ 
+ 	ndev->irq = platform_get_irq(pdev, 0);
